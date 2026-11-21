@@ -204,6 +204,7 @@
             <div class="inline-block bg-white rounded-xl text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:max-w-md sm:w-full border border-slate-200 z-10">
                 <form onsubmit="submitEditSerial(event)">
                     <input type="hidden" id="edit-serial-id">
+                    <input type="hidden" id="edit-serial-is-shipped" value="false">
                     
                     <div class="px-6 py-4 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
                         <h3 class="font-bold text-michigan-blue text-sm uppercase tracking-wide">Edit Serial & Device Location</h3>
@@ -214,11 +215,25 @@
                             <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Serial Code / Barcode</label>
                             <input type="text" id="edit-serial-code" required class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-michigan-blue/20 focus:border-michigan-blue focus:outline-none">
                         </div>
-                        <div>
-                            <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Target Storage Node / Container ID</label>
-                            <input type="text" id="edit-serial-container" placeholder="e.g. PALLET-04 or SHELF-B3" required class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-michigan-blue/20 focus:border-michigan-blue focus:outline-none">
+
+                        <!-- SHIPPED ITEM STATUS SELECTOR (Visible only for shipped items) -->
+                        <div id="edit-shipped-status-group" class="hidden">
+                            <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Shipped Disposition / Action</label>
+                            <select id="edit-shipped-status" onchange="handleShippedStatusChange()" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-bold bg-white focus:ring-2 focus:ring-michigan-blue/20 focus:border-michigan-blue focus:outline-none">
+                                <option value="DISPO">DISPO</option>
+                                <option value="DEPLOYED">DEPLOYED</option>
+                                <option value="RETURN TO SPARES ROOM">RETURN TO SPARES ROOM</option>
+                            </select>
                         </div>
-                        <div>
+
+                        <!-- LOCATION / CONTAINER INPUT -->
+                        <div id="edit-serial-container-group">
+                            <label id="edit-serial-container-label" class="block text-xs font-bold text-slate-500 uppercase mb-1">Target Storage Node / Container ID</label>
+                            <input type="text" id="edit-serial-container" placeholder="e.g. PALLET-04 or SHELF-B3" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-michigan-blue/20 focus:border-michigan-blue focus:outline-none">
+                        </div>
+
+                        <!-- SPARES ROOM CONTAINER TYPE (Hidden for shipped items unless returning to spares room) -->
+                        <div id="edit-serial-type-group">
                             <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Container Type</label>
                             <select id="edit-serial-container-type" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-michigan-blue/20 focus:border-michigan-blue focus:outline-none">
                                 <option value="Storage Shelf">Storage Shelf</option>
@@ -1096,7 +1111,7 @@
                          data-location="${locationLabel.toLowerCase()}"
                          data-model="${(s.model_name || '').toLowerCase()}"
                          data-sku="${(s.sku || '').toLowerCase()}">
-                        <div onclick="openEditSerialModal('${s.id}', '${s.serial_code}', '${locationLabel}', '${s.container_type || 'Storage Shelf'}')" class="truncate pr-2 cursor-pointer flex-grow">
+                        <div onclick="openEditSerialModal('${s.id}', '${s.serial_code}', '${locationLabel}', '${s.container_type || 'Storage Shelf'}', ${Boolean(s.is_shipped)})" class="truncate pr-2 cursor-pointer flex-grow">
                             <div class="flex items-center space-x-1">
                                 <span class="font-mono text-xs font-bold text-slate-800 block truncate group-hover:text-michigan-blue transition-colors">${s.serial_code}</span>
                             </div>
@@ -1114,11 +1129,63 @@
             });
         }
 
-        function openEditSerialModal(id, serialCode, containerId, containerType) {
+        function handleShippedStatusChange() {
+            const status = document.getElementById('edit-shipped-status').value;
+            const containerLabel = document.getElementById('edit-serial-container-label');
+            const containerInput = document.getElementById('edit-serial-container');
+            const typeGroup = document.getElementById('edit-serial-type-group');
+
+            if (status === 'RETURN TO SPARES ROOM') {
+                containerLabel.innerText = 'Target Spares Container ID (Required)';
+                containerInput.placeholder = 'e.g. PALLET-04 or SHELF-B3';
+                containerInput.required = true;
+                if (['DISPO', 'DEPLOYED', 'SHIPPED'].includes(containerInput.value.toUpperCase())) {
+                    containerInput.value = '';
+                }
+                typeGroup.classList.remove('hidden');
+            } else {
+                containerLabel.innerText = 'Deployed Location / Destination Note (Optional)';
+                containerInput.placeholder = `Defaults to ${status} if left blank`;
+                containerInput.required = false;
+                typeGroup.classList.add('hidden');
+            }
+        }
+
+        function openEditSerialModal(id, serialCode, containerId, containerType, isShipped = false) {
             document.getElementById('edit-serial-id').value = id;
             document.getElementById('edit-serial-code').value = serialCode;
-            document.getElementById('edit-serial-container').value = containerId === 'Unassigned' ? '' : containerId;
-            document.getElementById('edit-serial-container-type').value = containerType || 'Storage Shelf';
+            document.getElementById('edit-serial-is-shipped').value = isShipped ? 'true' : 'false';
+
+            const shippedGroup = document.getElementById('edit-shipped-status-group');
+            const shippedSelect = document.getElementById('edit-shipped-status');
+            const typeGroup = document.getElementById('edit-serial-type-group');
+            const containerLabel = document.getElementById('edit-serial-container-label');
+            const containerInput = document.getElementById('edit-serial-container');
+
+            if (isShipped) {
+                shippedGroup.classList.remove('hidden');
+                const upperLoc = (containerId || '').toUpperCase();
+                if (upperLoc === 'DISPO') {
+                    shippedSelect.value = 'DISPO';
+                    containerInput.value = '';
+                } else if (upperLoc === 'DEPLOYED') {
+                    shippedSelect.value = 'DEPLOYED';
+                    containerInput.value = '';
+                } else {
+                    shippedSelect.value = 'DEPLOYED';
+                    containerInput.value = upperLoc === 'SHIPPED' ? '' : containerId;
+                }
+                handleShippedStatusChange();
+            } else {
+                shippedGroup.classList.add('hidden');
+                typeGroup.classList.remove('hidden');
+                containerLabel.innerText = 'Target Storage Node / Container ID';
+                containerInput.placeholder = 'e.g. PALLET-04 or SHELF-B3';
+                containerInput.required = true;
+                containerInput.value = containerId === 'Unassigned' ? '' : containerId;
+                document.getElementById('edit-serial-container-type').value = containerType || 'Storage Shelf';
+            }
+
             toggleModal('edit-serial-modal');
         }
 
@@ -1126,12 +1193,30 @@
             e.preventDefault();
             const serialId = document.getElementById('edit-serial-id').value;
             const serialCode = document.getElementById('edit-serial-code').value.trim();
-            const containerId = document.getElementById('edit-serial-container').value.trim();
+            const wasShipped = document.getElementById('edit-serial-is-shipped').value === 'true';
+            let containerId = document.getElementById('edit-serial-container').value.trim();
             const containerType = document.getElementById('edit-serial-container-type').value;
 
-            if (!serialId || !serialCode || !containerId) {
-                showToast("Please fill out all fields.", "warning");
-                return;
+            let targetIsShipped = wasShipped;
+
+            if (wasShipped) {
+                const shippedStatus = document.getElementById('edit-shipped-status').value;
+                if (shippedStatus === 'RETURN TO SPARES ROOM') {
+                    targetIsShipped = false;
+                    if (!containerId) {
+                        showToast("Please specify a target shelf or pallet ID to return this switch to the spares room.", "warning");
+                        return;
+                    }
+                } else {
+                    targetIsShipped = true;
+                    // Save the chosen status (DISPO or DEPLOYED) or custom location tag
+                    containerId = containerId ? containerId : shippedStatus;
+                }
+            } else {
+                if (!serialId || !serialCode || !containerId) {
+                    showToast("Please fill out all fields.", "warning");
+                    return;
+                }
             }
 
             try {
@@ -1141,7 +1226,8 @@
                     body: JSON.stringify({
                         serial_code: serialCode,
                         container_id: containerId,
-                        container_type: containerType
+                        container_type: containerType,
+                        is_shipped: targetIsShipped
                     })
                 });
 
@@ -1151,8 +1237,17 @@
                     return;
                 }
 
+                if (data.model_id && data.new_global_total !== undefined) {
+                    updateSidebarGlobalCount(data.model_id, data.new_global_total);
+                }
+
                 toggleModal('edit-serial-modal');
-                showToast("Device updated successfully.", "info");
+                showToast(
+                    wasShipped && !targetIsShipped 
+                        ? `Device returned to Spares Room (${containerId.toUpperCase()}).` 
+                        : "Device updated successfully.",
+                    "info"
+                );
                 refreshActiveView();
             } catch (err) {
                 console.error(err);

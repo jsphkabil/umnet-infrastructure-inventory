@@ -666,11 +666,12 @@ def export_google_sheets():
 
 @app.route('/api/serials/<int:serial_id>/update', methods=['POST'])
 def update_serial(serial_id):
-    """Update serial number code and/or relocate device to a new container."""
+    """Update serial number code, shipped status/destination, or relocate device to a container."""
     data = request.get_json() or {}
     new_serial_code = data.get('serial_code', '').strip().upper()
     new_container_id = data.get('container_id', '').strip().upper()
     new_container_type = data.get('container_type', 'Storage Shelf').strip()
+    is_shipped_payload = data.get('is_shipped')
 
     serial = SerialNumber.query.get_or_404(serial_id)
     old_alloc = serial.location
@@ -687,44 +688,64 @@ def update_serial(serial_id):
                 return jsonify({'success': False, 'error': f'Serial number {new_serial_code} already exists!'}), 400
         serial.serial_code = new_serial_code
 
-    # 2. Relocate Device if container changed
-    if new_container_id and (not old_alloc or old_alloc.container_id != new_container_id):
-        # Find or create target allocation
-        target_alloc = PhysicalAllocation.query.filter_by(
-            model_id=model_id, 
-            container_id=new_container_id
-        ).first()
+    # Determine target state: shipped vs in spares room
+    target_is_shipped = bool(is_shipped_payload) if is_shipped_payload is not None else serial.is_shipped
 
-        if not target_alloc:
-            target_alloc = PhysicalAllocation(
-                model_id=model_id,
-                container_id=new_container_id,
-                container_type=new_container_type,
-                quantity=0
-            )
-            db.session.add(target_alloc)
-            db.session.flush()
-
-        # Re-assign serial location ID explicitly
-        serial.location_id = target_alloc.id
-        target_alloc.quantity += 1
-
-        # Decrement old allocation quantity
-        if old_alloc:
+    if target_is_shipped:
+        # Device is (or remains) in Shipped Manifest
+        if not serial.is_shipped and old_alloc:
+            # Moving from spares room to shipped
             old_alloc.quantity -= 1
+            if old_alloc.quantity <= 0:
+                db.session.delete(old_alloc)
 
-        # Commit location & serial updates FIRST before purging empty allocation
+        serial.is_shipped = True
+        serial.location_id = None
+        serial.shipped_destination = new_container_id if new_container_id else 'SHIPPED'
         db.session.commit()
-
-        # Clean up old allocation if empty
-        if old_alloc and old_alloc.quantity <= 0:
-            # Re-fetch old allocation to ensure safe deletion without cascading onto moved serials
-            alloc_to_delete = PhysicalAllocation.query.get(old_alloc.id)
-            if alloc_to_delete and alloc_to_delete.quantity <= 0:
-                db.session.delete(alloc_to_delete)
-                db.session.commit()
     else:
-        db.session.commit()
+        # Device is in (or returning to) the Spares Room
+        if not new_container_id:
+            return jsonify({'success': False, 'error': 'Target storage container ID is required for spares room items.'}), 400
+
+        # Returning from Shipped OR moving between containers
+        if serial.is_shipped or not old_alloc or old_alloc.container_id != new_container_id:
+            target_alloc = PhysicalAllocation.query.filter_by(
+                model_id=model_id,
+                container_id=new_container_id
+            ).first()
+
+            if not target_alloc:
+                target_alloc = PhysicalAllocation(
+                    model_id=model_id,
+                    container_id=new_container_id,
+                    container_type=new_container_type,
+                    quantity=0
+                )
+                db.session.add(target_alloc)
+                db.session.flush()
+
+            serial.is_shipped = False
+            serial.shipped_destination = None
+            serial.location_id = target_alloc.id
+            target_alloc.quantity += 1
+
+            # Decrement old allocation quantity if it came from another spares room container
+            if old_alloc:
+                old_alloc.quantity -= 1
+
+            db.session.commit()
+
+            if old_alloc and old_alloc.quantity <= 0:
+                alloc_to_delete = PhysicalAllocation.query.get(old_alloc.id)
+                if alloc_to_delete and alloc_to_delete.quantity <= 0:
+                    db.session.delete(alloc_to_delete)
+                    db.session.commit()
+        else:
+            # Same container, check if container_type changed
+            if old_alloc and new_container_type and old_alloc.container_type != new_container_type:
+                old_alloc.container_type = new_container_type
+            db.session.commit()
 
     model_obj = EquipmentModel.query.get(model_id)
     return jsonify({
@@ -737,14 +758,26 @@ def update_serial(serial_id):
 
 @app.route('/api/import/csv', methods=['POST'])
 def import_csv():
-    """Import inventory records supporting Status column and tiered ADD/SUBTRACT/REPLACE logic."""
+    """Import inventory records supporting Status column, deduplicated serial upserts, and ADD/SUBTRACT/REPLACE logic."""
     try:
         mode = request.form.get('mode', 'add').lower()
         csv_text = None
 
         if 'file' in request.files and request.files['file'].filename != '':
             file = request.files['file']
-            csv_text = file.read().decode('utf-8-sig', errors='replace')
+            filename_lower = file.filename.lower()
+            if filename_lower.endswith(('.xlsx', '.xls')):
+                return jsonify({
+                    'success': False,
+                    'error': 'Native .xlsx/.xls binary files cannot be parsed directly. Please save/export as .csv or copy-paste the cells directly from Excel/Google Sheets.'
+                }), 400
+            raw_bytes = file.read()
+            if b'\x00' in raw_bytes[:1024] or raw_bytes.startswith(b'PK\x03\x04'):
+                return jsonify({
+                    'success': False,
+                    'error': 'Binary spreadsheet detected. Please save as CSV (Comma delimited) or paste raw rows.'
+                }), 400
+            csv_text = raw_bytes.decode('utf-8-sig', errors='replace')
         elif request.is_json:
             data = request.get_json() or {}
             csv_text = data.get('csv_content', '')
@@ -772,22 +805,52 @@ def import_csv():
 
         headers = None
         rows_processed = 0
-        items_modified = 0
+        items_added = 0
+        items_updated = 0
+        items_removed = 0
 
         model_cache = {}
         alloc_cache = {}
+        serial_cache = {}
 
         def parse_is_shipped(status_str, container_str):
             s = (status_str or '').strip().lower()
             c = (container_str or '').strip().upper()
-            if s in ['shipped', 'yes', 'true', 'outside', 'out', 'outside spares room', 'deployed']:
+            if s in ['shipped', 'yes', 'true', 'outside', 'out', 'outside spares room', 'deployed', 'dispo']:
                 return True
-            if c == 'SHIPPED':
+            if c in ['SHIPPED', 'DISPO', 'DEPLOYED']:
                 return True
             return False
 
+        def normalize_container_type(raw_type):
+            t = (raw_type or '').strip().lower()
+            if 'pallet' in t:
+                return 'Pallet Array'
+            return 'Storage Shelf'
+
+        def get_or_create_alloc(model_id, container_id, container_type):
+            alloc_key = (model_id, container_id)
+            if alloc_key in alloc_cache:
+                alloc = alloc_cache[alloc_key]
+                # Ensure it wasn't deleted earlier in this batch
+                if alloc in db.session:
+                    return alloc
+
+            alloc = PhysicalAllocation.query.filter_by(model_id=model_id, container_id=container_id).first()
+            if not alloc:
+                alloc = PhysicalAllocation(
+                    model_id=model_id,
+                    container_id=container_id,
+                    container_type=normalize_container_type(container_type),
+                    quantity=0
+                )
+                db.session.add(alloc)
+                db.session.flush()
+            alloc_cache[alloc_key] = alloc
+            return alloc
+
         for row in reader:
-            if not row or not any(row):
+            if not row or not any(cell.strip() for cell in row):
                 continue
 
             row_str = " ".join(row).lower()
@@ -820,7 +883,7 @@ def import_csv():
                         elif 'serial' in h_key:
                             raw_serial_code = val or raw_serial_code
             else:
-                # Positional fallback: 7-column new format vs 6-column legacy format
+                # Positional fallback: 7-column export format vs 6-column legacy format
                 if len(row) >= 7:
                     container_id = row[0].strip() or container_id
                     container_type = row[1].strip() or container_type
@@ -837,10 +900,11 @@ def import_csv():
 
             sku = sku.upper()
             container_id = container_id.upper()
-            raw_serial_code = raw_serial_code.upper() if raw_serial_code else "00000000"
+            final_sn = raw_serial_code.upper() if raw_serial_code else "00000000"
             row_is_shipped = parse_is_shipped(status_val, container_id)
 
             if mode in ['add', 'replace']:
+                # 1. Resolve or create EquipmentModel
                 if sku not in model_cache:
                     model = EquipmentModel.query.filter_by(sku=sku).first()
                     if not model:
@@ -851,106 +915,113 @@ def import_csv():
                 else:
                     model = model_cache[sku]
 
-                final_sn = '00000000' if not raw_serial_code else raw_serial_code
+                # 2. Check if a non-placeholder serial already exists (in DB or earlier in this sheet)
+                existing_sn = None
+                if final_sn != '00000000':
+                    existing_sn = serial_cache.get(final_sn)
+                    if not existing_sn:
+                        existing_sn = SerialNumber.query.filter_by(serial_code=final_sn).first()
 
-                if row_is_shipped:
-                    # Route straight to Shipped Manifest without creating a Spares Room allocation
-                    dest_label = container_id if container_id not in ['UNASSIGNED', ''] else 'SHIPPED'
-                    new_sn = SerialNumber(
-                        serial_code=final_sn,
-                        model_id=model.id,
-                        location_id=None,
-                        is_shipped=True,
-                        shipped_destination=dest_label
-                    )
-                    db.session.add(new_sn)
-                    items_modified += 1
-                else:
-                    # Active Spares Room item
-                    alloc_key = (model.id, container_id)
-                    if alloc_key not in alloc_cache:
-                        alloc = PhysicalAllocation.query.filter_by(model_id=model.id, container_id=container_id).first()
-                        if not alloc:
-                            alloc = PhysicalAllocation(
-                                model_id=model.id,
-                                container_id=container_id,
-                                container_type=container_type,
-                                quantity=0
-                            )
-                            db.session.add(alloc)
-                            db.session.flush()
-                        alloc_cache[alloc_key] = alloc
+                if existing_sn:
+                    # UPDATE EXISTING SERIAL (Last row in sheet wins)
+                    old_alloc = existing_sn.location
+                    if old_alloc and old_alloc.quantity > 0:
+                        old_alloc.quantity -= 1
+
+                    # Update model association if SKU changed
+                    existing_sn.model_id = model.id
+
+                    if row_is_shipped:
+                        dest_label = container_id if container_id not in ['UNASSIGNED', ''] else 'SHIPPED'
+                        existing_sn.is_shipped = True
+                        existing_sn.location_id = None
+                        existing_sn.shipped_destination = dest_label
                     else:
-                        alloc = alloc_cache[alloc_key]
+                        target_alloc = get_or_create_alloc(model.id, container_id, container_type)
+                        existing_sn.is_shipped = False
+                        existing_sn.shipped_destination = None
+                        existing_sn.location_id = target_alloc.id
+                        target_alloc.quantity += 1
 
-                    new_sn = SerialNumber(
-                        serial_code=final_sn,
-                        model_id=model.id,
-                        location_id=alloc.id,
-                        is_shipped=False,
-                        shipped_destination=None
-                    )
-                    db.session.add(new_sn)
-                    alloc.quantity += 1
-                    items_modified += 1
+                    serial_cache[final_sn] = existing_sn
+                    items_updated += 1
+                else:
+                    # CREATE NEW SERIAL
+                    if row_is_shipped:
+                        dest_label = container_id if container_id not in ['UNASSIGNED', ''] else 'SHIPPED'
+                        new_sn = SerialNumber(
+                            serial_code=final_sn,
+                            model_id=model.id,
+                            location_id=None,
+                            is_shipped=True,
+                            shipped_destination=dest_label
+                        )
+                        db.session.add(new_sn)
+                    else:
+                        target_alloc = get_or_create_alloc(model.id, container_id, container_type)
+                        new_sn = SerialNumber(
+                            serial_code=final_sn,
+                            model_id=model.id,
+                            location_id=target_alloc.id,
+                            is_shipped=False,
+                            shipped_destination=None
+                        )
+                        db.session.add(new_sn)
+                        target_alloc.quantity += 1
+
+                    if final_sn != '00000000':
+                        serial_cache[final_sn] = new_sn
+                    items_added += 1
 
             elif mode == 'subtract':
-                model = EquipmentModel.query.filter_by(sku=sku).first()
-                if model:
-                    target_serial = None
+                target_serial = None
 
-                    # 1. Try matching a specific serial code first (both active and shipped)
-                    if raw_serial_code != '00000000':
-                        # Prefer active spares room match first, then shipped match
-                        target_serial = SerialNumber.query.filter_by(
-                            model_id=model.id,
-                            serial_code=raw_serial_code,
-                            is_shipped=False
-                        ).first()
-                        if not target_serial:
-                            target_serial = SerialNumber.query.filter_by(
-                                model_id=model.id,
-                                serial_code=raw_serial_code,
-                                is_shipped=True
-                            ).first()
-                    else:
-                        # Fallback for generic '00000000' barcodes: check active container first, then shipped
+                # Prefer exact serial match across database regardless of SKU drift
+                if final_sn != '00000000':
+                    target_serial = SerialNumber.query.filter_by(serial_code=final_sn, is_shipped=False).first()
+                    if not target_serial:
+                        target_serial = SerialNumber.query.filter_by(serial_code=final_sn, is_shipped=True).first()
+                else:
+                    model = EquipmentModel.query.filter_by(sku=sku).first()
+                    if model:
                         alloc = PhysicalAllocation.query.filter_by(model_id=model.id, container_id=container_id).first()
                         if alloc:
-                            target_serial = SerialNumber.query.filter_by(
-                                location_id=alloc.id,
-                                is_shipped=False
-                            ).first()
+                            target_serial = SerialNumber.query.filter_by(location_id=alloc.id, is_shipped=False).first()
                         if not target_serial:
-                            target_serial = SerialNumber.query.filter_by(
-                                model_id=model.id,
-                                is_shipped=True
-                            ).first()
+                            target_serial = SerialNumber.query.filter_by(model_id=model.id, is_shipped=True).first()
 
-                    if target_serial:
-                        if not target_serial.is_shipped:
-                            # Tier 1: Currently in Spares Room -> Move to Shipped Manifest
-                            old_alloc = target_serial.location
-                            dest_label = container_id if container_id not in ['UNASSIGNED', ''] else 'SHIPPED'
-                            target_serial.is_shipped = True
-                            target_serial.location_id = None
-                            target_serial.shipped_destination = dest_label
+                if target_serial:
+                    if not target_serial.is_shipped:
+                        old_alloc = target_serial.location
+                        dest_label = container_id if container_id not in ['UNASSIGNED', ''] else 'SHIPPED'
+                        target_serial.is_shipped = True
+                        target_serial.location_id = None
+                        target_serial.shipped_destination = dest_label
 
-                            if old_alloc:
-                                old_alloc.quantity -= 1
-                                if old_alloc.quantity <= 0:
-                                    db.session.delete(old_alloc)
-                        else:
-                            # Tier 2: Already marked as Shipped -> Permanently delete from DB
-                            db.session.delete(target_serial)
+                        if old_alloc and old_alloc.quantity > 0:
+                            old_alloc.quantity -= 1
+                    else:
+                        db.session.delete(target_serial)
 
-                        items_modified += 1
+                    items_removed += 1
 
             rows_processed += 1
 
+        # Safeguard: Reconcile all allocation quantities against actual active serial counts and purge empty containers
+        db.session.flush()
+        for alloc in PhysicalAllocation.query.all():
+            actual_count = SerialNumber.query.filter_by(location_id=alloc.id, is_shipped=False).count()
+            if actual_count <= 0:
+                db.session.delete(alloc)
+            else:
+                alloc.quantity = actual_count
+
         db.session.commit()
 
-        msg = f'Import completed ({mode.upper()} mode): {items_modified} units processed across {rows_processed} rows.'
+        if mode == 'subtract':
+            msg = f'Subtract completed: {items_removed} units processed across {rows_processed} rows.'
+        else:
+            msg = f'Import completed ({mode.upper()}): {items_added} added, {items_updated} updated across {rows_processed} rows.'
         return jsonify({'success': True, 'message': msg})
 
     except Exception as e:
