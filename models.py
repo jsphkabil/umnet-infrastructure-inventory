@@ -33,17 +33,24 @@ class SerialNumber(db.Model):
     __tablename__ = 'serial_numbers'
     
     id = db.Column(db.Integer, primary_key=True)
-    # FIX: Explicitly set unique=False so default placeholder barcodes ('00000000') can be reused
     serial_code = db.Column(db.String(100), nullable=False, unique=False, index=True)
+    is_shipped = db.Column(db.Boolean, default=False, nullable=False)
+    shipped_destination = db.Column(db.String(120), nullable=True)
     
     model_id = db.Column(db.Integer, db.ForeignKey('equipment_models.id', ondelete='CASCADE'), nullable=False)
-    location_id = db.Column(db.Integer, db.ForeignKey('physical_allocations.id', ondelete='CASCADE'), nullable=False)
+    location_id = db.Column(db.Integer, db.ForeignKey('physical_allocations.id', ondelete='CASCADE'), nullable=True)
 
     def to_dict(self):
+        if self.is_shipped:
+            loc = self.shipped_destination if self.shipped_destination else "SHIPPED"
+        else:
+            loc = self.location.container_id if self.location else "Unassigned"
+            
         return {
             'id': self.id,
             'serial_code': self.serial_code,
             'model_id': self.model_id,
+            'is_shipped': self.is_shipped,
             'location_id': self.location_id,
-            'container_id': self.location.container_id if self.location else "Unassigned"
+            'container_id': loc
         }
